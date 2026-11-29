@@ -19,6 +19,9 @@ CUE_LABELS = {
     "tampered": "tampered", "tampering": "tampered", "manipulated": "tampered",
     "manipulation": "tampered", "edited": "tampered", "altered": "tampered",
     "doctored": "tampered", "photoshopped": "tampered", "composited": "tampered",
+    "ai generation": "synthetic", "ai-created": "synthetic", "ai created": "synthetic",
+    "deepfake": "synthetic", "forged": "tampered", "forgery": "tampered",
+    "spliced": "tampered", "splicing": "tampered", "inpainted": "tampered", "inpainting": "tampered",
 }
 CUE_PATTERN = re.compile(
     r"\b(" + "|".join(re.escape(cue) for cue in sorted(CUE_LABELS, key=len, reverse=True)) + r")\b"
@@ -27,6 +30,15 @@ NEGATION_PATTERN = re.compile(
     r"\b(?:not|no|never|without|cannot|can't|nothing|free of|lacks|lacking|absent|n't)\b"
 )
 CLAUSE_SPLIT = re.compile(r"[,;:]|\bbut\b|\bhowever\b|\balthough\b|\bwhereas\b")
+# "whether it is tampered", "cannot determine if ...": a question or doubt, not a verdict.
+HEDGE_PATTERN = re.compile(
+    r"\bwhether\b|(?<!\bas )\bif\b|\b(?:cannot|can't|unable to|impossible to|not possible to|hard to|difficult to)"
+    r"\s+(?:\w+\s+)?(?:determine|tell|identify|say|confirm|conclude|know|judge)\b"
+)
+_OPTION = r"(?:real|(?:full(?:y)?\s+)?synthetic|tampered|manipulated|authentic|fake|ai-generated)"
+_JOIN = r"(?:\s*[,/]\s*(?:or\s+|and\s+)?|\s+(?:or|and)\s+)"
+# "real, full synthetic, or tampered": the prompt's options echoed back, not a verdict.
+OPTION_LIST = re.compile(rf"\b{_OPTION}\b(?:{_JOIN}{_OPTION}\b)+")
 
 
 def strict_classification(response: str) -> str | None:
@@ -57,6 +69,8 @@ def _sentence_verdict(sentence: str) -> str | None:
     for match in CUE_PATTERN.finditer(sentence):
         label = CUE_LABELS[match.group(1)]
         clause = CLAUSE_SPLIT.split(sentence[: match.start()])[-1]
+        if HEDGE_PATTERN.search(clause):
+            continue
         if NEGATION_PATTERN.search(clause):
             # "no signs of manipulation" asserts the opposite of its cue.
             if label == "real":
@@ -64,6 +78,15 @@ def _sentence_verdict(sentence: str) -> str | None:
             return "real"
         return label
     return None
+
+
+def _drop_option_list(match: re.Match) -> str:
+    """Blank a list that offers real alongside a manipulated label: the prompt's choices, echoed.
+
+    "Synthetic or tampered" stays: it is a verdict (manipulated, either way).
+    """
+    labels = {CUE_LABELS[word] for word in re.findall(r"real|synthetic|tampered|manipulated|authentic|fake|ai-generated", match.group(0))}
+    return " " if "real" in labels and len(labels) > 1 else match.group(0)
 
 
 def lenient_classification(response: str) -> str | None:
@@ -82,7 +105,7 @@ def lenient_classification(response: str) -> str | None:
     strict = strict_classification(response)
     if strict is not None:
         return strict
-    sentences = _sentences(text.lower())
+    sentences = _sentences(OPTION_LIST.sub(_drop_option_list, text.lower()))
     if not sentences:
         return None
     opening = _sentence_verdict(sentences[0])

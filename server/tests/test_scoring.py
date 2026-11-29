@@ -18,7 +18,37 @@ RESPONSES = [
     "I cannot tell.",
     "",
     "It isn't fake; it's an authentic photograph.",
+    "To determine whether this image is real, synthetic, or tampered, I will look at the lighting. The shadows suggest it was edited.",
+    "I cannot determine whether the image is tampered.",
+    "The image is not real. It shows clear signs of AI generation.",
+    "The image looks as if it was edited.",
+    "This photo is real and authentic.",
 ]
+
+LENIENT = {
+    # The prompt's options echoed back are not a verdict; the conclusion is.
+    "To determine whether this image is real, synthetic, or tampered, I will look at the lighting. The shadows suggest it was edited.": "tampered",
+    "Can you identify if this image is real, full synthetic, or tampered? Looking closely, the hand was pasted in and the edges are altered.": "tampered",
+    "Is it real or tampered? It is real.": "real",
+    # Without "real" in the list it is a verdict: manipulated, either way.
+    "This image is likely synthetic or tampered.": "synthetic",
+    # Doubt is not a verdict, and is not "real" either.
+    "I cannot determine whether the image is tampered.": None,
+    "It is hard to tell if it's real, but the sky looks edited.": "tampered",
+    "The image is not real. It shows clear signs of AI generation.": "synthetic",
+    "This is a deepfake.": "synthetic",
+    "The face was inpainted.": "tampered",
+    # Unchanged behavior.
+    "The image looks as if it was edited.": "tampered",
+    "This photo is real and authentic.": "real",
+    "The image shows no signs of manipulation.": "real",
+    "There is no evidence that this is synthetic.": "real",
+}
+
+
+@pytest.mark.parametrize(("response", "expected"), LENIENT.items())
+def test_lenient_verdicts(response, expected):
+    assert scoring.lenient_classification(response) == expected
 
 
 @pytest.mark.parametrize("response", RESPONSES)
