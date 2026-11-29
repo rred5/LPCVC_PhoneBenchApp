@@ -174,12 +174,23 @@ def _requeue(db, unit, now: float, attempts: int) -> str | None:
     return new_unit
 
 
+def _was_downloading(db, unit) -> bool:
+    """Whether the unit's phone last reported downloading the model for this unit."""
+    row = db.execute("SELECT status_json FROM devices WHERE device_id = ?", (unit["device_id"],)).fetchone()
+    status = json.loads(row["status_json"]) if row and row["status_json"] else {}
+    return status.get("state") == "downloading" and status.get("unit_id") == unit["unit_id"]
+
+
 def _recover_lost(db, cfg: Config, unit, now: float, reason: str) -> None:
-    """The phone stopped working on `unit` partway: blame the run in progress, requeue the rest."""
+    """The phone stopped working on `unit` partway: blame the run in progress, requeue the rest.
+
+    No run is blamed when the phone last said it was still downloading the model for
+    this unit: no run had started, so a dropped connection there is not a crash.
+    """
     in_progress = db.execute(
         "SELECT * FROM runs WHERE unit_id = ? AND status = 'pending' ORDER BY position LIMIT 1", (unit["unit_id"],)
     ).fetchone()
-    if in_progress is not None:
+    if in_progress is not None and not _was_downloading(db, unit):
         crashes = in_progress["crashes"] + 1
         if crashes >= cfg.queue["max_run_crashes"]:
             db.execute(

@@ -321,3 +321,73 @@ def test_geniex_timing_metrics_are_kept(env):
     runs = list(csv.DictReader(io.StringIO(env.client.get(f"/api/v1/jobs/{job_id}/outputs/runs.csv").content.decode("utf-8-sig"))))
     reported = [row for row in runs if row["run_id"] in {run["run_id"] for run in unit["runs"]}]
     assert reported and all((row["media_ms"], row["prompt_time_ms"], row["decode_time_ms"]) == ("412.5", "230.0", "1800.0") for row in reported)
+
+
+def test_lease_expiry_while_downloading_blames_no_run(env):
+    job = env.submit().json()
+    worker = env.worker()
+    unit = worker.take_unit()
+    for _ in range(2):
+        # The phone said it was downloading the model, then went quiet (e.g. lost its connection).
+        assert worker.poll("downloading", unit["unit_id"]).status_code == 200
+        env.clock.advance(env.cfg.queue["lease_seconds"] + 1)
+        unit = worker.take_unit()
+    # Two drops while downloading would have skipped the first run as a crash; now no run is blamed.
+    assert len(unit["runs"]) == 4
+    worker.run_unit(unit)
+    detail = env.job(job["job_id"])
+    assert detail["status"] == "done" and detail["runs"]["completed"] == 4 and detail["runs"]["error"] == 0
+
+
+def test_lease_expiry_while_running_still_blames_the_run(env):
+    env.submit()
+    worker = env.worker()
+    unit = worker.take_unit()
+    worker.poll("running", unit["unit_id"])
+    env.clock.advance(env.cfg.queue["lease_seconds"] + 1)
+    worker.take_unit()
+    with env.app.state.store.tx() as db:
+        crashes = db.execute("SELECT crashes FROM runs WHERE run_id = ?", (unit["runs"][0]["run_id"],)).fetchone()[0]
+    assert crashes == 1
+
+
+def _run_with(env, worker, unit, metrics=None, **fields):
+    """Run a unit with every report's fields (and metrics) overridden."""
+    for index, run in enumerate(unit["runs"]):
+        body = worker.result(unit, run, index == 0)
+        body = {**body, **fields, "metrics": {**body["metrics"], **(metrics or {})}}
+        assert env.client.post(f"/api/v1/device/runs/{run['run_id']}", headers=worker.headers, json=body).status_code == 200
+    worker.finish(unit, "done")
+
+
+def test_blank_image_replies_are_flagged(env):
+    job = env.submit().json()
+    worker = env.worker()
+    unit = worker.take_unit()
+    _run_with(env, worker, unit, response="The image is a solid, uniform grey field with no discernible objects. This image is real.")
+    accuracy = env.client.get(f"/api/v1/jobs/{job['job_id']}/outputs/accuracy.json").json()
+    warnings = accuracy["groups"][0]["warnings"]
+    assert any("blank or uniform image" in warning for warning in warnings)
+    assert any("identical across 2 different images" in warning for warning in warnings)
+    summary = env.client.get(f"/api/v1/jobs/{job['job_id']}/outputs/summary.json").json()
+    assert summary[0]["warnings"] == warnings
+
+
+def test_normal_replies_have_no_warnings(env):
+    job = env.submit().json()
+    env.worker().run_until_idle()
+    summary = env.client.get(f"/api/v1/jobs/{job['job_id']}/outputs/summary.json").json()
+    assert summary[0]["warnings"] == [] and summary[0]["truncated"] == 0
+
+
+def test_token_limit_and_throttling_are_flagged(env):
+    job = env.submit(run={"max_tokens": 100}).json()
+    worker = env.worker()
+    unit = worker.take_unit()
+    _run_with(env, worker, unit, thermal_status="severe", metrics={"generated_tokens": 100, "stop_reason": "eos"})
+    rows = list(csv.DictReader(io.StringIO(env.client.get(f"/api/v1/jobs/{job['job_id']}/outputs/runs.csv").content.decode("utf-8-sig"))))
+    assert {(row["stop_reason"], row["truncated"]) for row in rows} == {("eos", "True")}
+    summary = env.client.get(f"/api/v1/jobs/{job['job_id']}/outputs/summary.json").json()
+    assert summary[0]["truncated"] == 4
+    assert any("hit the token limit" in warning for warning in summary[0]["warnings"])
+    assert any("throttling (up to severe)" in warning for warning in summary[0]["warnings"])

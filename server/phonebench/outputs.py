@@ -6,8 +6,9 @@ Files:
 - `runs.csv`      — one row per run, harness column names; for a multi-turn
                     prompt, the response and metrics are the first turn's
 - `turns.csv`     — one row per turn, when the job has a multi-turn prompt
-- `summary.json`  — mean and SD per model, compute unit and prompt
-- `accuracy.json` — scores for labeled images, when the job has any
+- `summary.json`  — mean and SD per model, compute unit and prompt, with warnings
+- `accuracy.json` — scores for labeled images, when the job has any, with warnings
+                    (blank-image replies, identical replies, token-limit cut-offs, throttling)
 - `runs/<run_id>.json` — each run's raw report, when `save_raw_result` is on
 - `outputs.zip`   — all of the above
 
@@ -21,6 +22,7 @@ from datetime import datetime
 import io
 import json
 from pathlib import Path
+import re
 import statistics
 import zipfile
 
@@ -34,6 +36,14 @@ STATUS_WORDS = {"completed": "passed", "error": "failed", "cancelled": "cancelle
 DEVICE_FIELDS = (
     "load_ms", "warm", "battery_c", "thermal_status", "free_memory_mb",
     "framework", "framework_version", "runtime", "compute_unit",
+)
+RUN_FIELDS = ("stop_reason", "truncated")
+# Android's PowerManager thermal states at which the phone throttles.
+THROTTLED = ("moderate", "severe", "critical", "emergency", "shutdown")
+# "a solid, uniform grey field", "a blank image": the model saw nothing.
+BLANK_PATTERN = re.compile(
+    r"\b(?:blank|solid|uniform|plain|featureless|empty)\b[^.\n]{0,40}?\b(?:gr[ae]y|black|white|image|field|background|frame|colou?r)\b"
+    r"|\bno (?:discernible|visible|identifiable) (?:objects|content|features|details)\b"
 )
 SCORE_FIELDS = (
     "expected_label", "predicted_label", "classification_valid", "classification_correct",
@@ -65,6 +75,16 @@ def _metric_values(result: dict, metrics: list[str]) -> dict:
         else:
             values[metric] = raw.get(metric)
     return values
+
+
+def _stop_fields(result: dict, max_tokens: int) -> dict:
+    """How generation ended; `truncated` when it hit the token limit, so a verdict may be cut off."""
+    raw = result.get("metrics") or {}
+    reason, generated = raw.get("stop_reason"), raw.get("generated_tokens")
+    if not raw:
+        return {"stop_reason": None, "truncated": None}
+    truncated = (reason is not None and reason != "eos") or (generated is not None and generated >= max_tokens)
+    return {"stop_reason": reason, "truncated": truncated}
 
 
 def collect(store: Store, job_id: str) -> tuple[dict, list[dict]]:
@@ -101,6 +121,7 @@ def collect(store: Store, job_id: str) -> tuple[dict, list[dict]]:
             "turns": len(turns(settings["run"]["prompts"][prompts[run["prompt_id"]]["position"]])),
             "status": STATUS_WORDS[run["status"]],
             **_metric_values(result, output["metrics"]),
+            **_stop_fields(result, settings["run"]["max_tokens"]),
             **{field: result.get(field) for field in DEVICE_FIELDS},
             "started_utc": result.get("started_at"),
             "finished_utc": result.get("finished_at"),
@@ -129,6 +150,30 @@ def _mean_sd(values: list[float]) -> tuple[float | None, float | None]:
     )
 
 
+def warnings(group: list[dict]) -> list[str]:
+    """Reasons a group's numbers may not mean what they seem; empty when nothing stands out."""
+    found = []
+    passed = [row for row in group if row["status"] == "passed"]
+    responses = [row["_raw"].get("response") or "" for row in passed]
+    blank = sum(bool(BLANK_PATTERN.search(text.lower())) for text in responses)
+    if blank >= 2 and blank * 2 >= len(passed):
+        found.append(
+            f"{blank} of {len(passed)} responses describe a blank or uniform image: "
+            "the model may not be seeing the images, so its accuracy is not meaningful"
+        )
+    images = {row["image"] for row in passed}
+    if len(images) > 1 and len({" ".join(text.lower().split()) for text in responses}) == 1:
+        found.append(f"All {len(passed)} responses are identical across {len(images)} different images")
+    truncated = sum(row.get("truncated") is True for row in group)
+    if truncated:
+        found.append(f"{truncated} of {len(group)} runs hit the token limit; their verdicts may be cut off")
+    hot = [row for row in group if row.get("thermal_status") in THROTTLED]
+    if hot:
+        worst = max((row["thermal_status"] for row in hot), key=THROTTLED.index)
+        found.append(f"{len(hot)} of {len(group)} runs ended with the phone throttling (up to {worst}); speed numbers may be low")
+    return found
+
+
 def summarize(rows: list[dict], metrics: list[str]) -> list[dict]:
     groups: dict[tuple, list[dict]] = {}
     for row in rows:
@@ -144,6 +189,8 @@ def summarize(rows: list[dict], metrics: list[str]) -> list[dict]:
         for metric in metrics:
             mean, sd = _mean_sd([row[metric] for row in passed if row.get(metric) is not None])
             summary[f"mean_{metric}"], summary[f"sd_{metric}"] = mean, sd
+        summary["truncated"] = sum(row.get("truncated") is True for row in group)
+        summary["warnings"] = warnings(group)
         summaries.append(summary)
     return summaries
 
@@ -190,11 +237,13 @@ def accuracy(rows: list[dict]) -> dict | None:
                 "model": model, "backend": backend, "prompt": prompt,
                 **_accuracy_counts(group),
                 "by_label": {label: _accuracy_counts(items) for label, items in sorted(by_label.items())},
+                "warnings": warnings(group),
             }
         )
     return {
         "note": "A failed run counts as attempted and incorrect. Strict needs a bare "
-        '{"classification": ...} object; lenient reads a verdict from prose; binary is real vs manipulated.',
+        '{"classification": ...} object; lenient reads a verdict from prose; binary is real vs manipulated. '
+        "Check each group's warnings before quoting its numbers.",
         "groups": result,
     }
 
@@ -202,7 +251,7 @@ def accuracy(rows: list[dict]) -> dict | None:
 TURN_COLUMNS = ("sequence", "run_id", "model", "backend", "image", "label", "prompt", "repetition", "turn", "status")
 
 
-def turn_rows(rows: list[dict], metrics: list[str], save_response: bool) -> list[dict]:
+def turn_rows(rows: list[dict], metrics: list[str], save_response: bool, max_tokens: int) -> list[dict]:
     """One row per turn of each multi-turn run; a turn the phone never reached has no row."""
     result = []
     for row in rows:
@@ -215,6 +264,7 @@ def turn_rows(rows: list[dict], metrics: list[str], save_response: bool) -> list
                     "turn": number,
                     "status": "failed" if turn.get("error") else "passed",
                     **_metric_values(turn, metrics),
+                    **_stop_fields(turn, max_tokens),
                     **({"response": turn.get("response")} if save_response else {}),
                     "error": turn.get("error"),
                 }
@@ -243,14 +293,15 @@ def build_files(store: Store, job_id: str) -> dict[str, bytes]:
         scored = any("binary_correct" in row for row in rows)
         columns = [
             "sequence", "run_id", "model", "backend", "mode", "image", "label", "prompt", "repetition", "turns", "status",
-            *output["metrics"], *DEVICE_FIELDS, "started_utc", "finished_utc", "elapsed_s",
+            *output["metrics"], *RUN_FIELDS, *DEVICE_FIELDS, "started_utc", "finished_utc", "elapsed_s",
             *(["response"] if output["save_response"] else []), "error",
             *(SCORE_FIELDS if scored else ()),
         ]
         files["runs.csv"] = _csv_bytes(rows, columns)
         if any(row["turns"] > 1 for row in rows):
-            turn_columns = [*TURN_COLUMNS, *output["metrics"], *(["response"] if output["save_response"] else []), "error"]
-            files["turns.csv"] = _csv_bytes(turn_rows(rows, output["metrics"], output["save_response"]), turn_columns)
+            turn_columns = [*TURN_COLUMNS, *output["metrics"], *RUN_FIELDS, *(["response"] if output["save_response"] else []), "error"]
+            max_tokens = job["settings"]["run"]["max_tokens"]
+            files["turns.csv"] = _csv_bytes(turn_rows(rows, output["metrics"], output["save_response"], max_tokens), turn_columns)
     if output["save_summary"]:
         files["summary.json"] = _json_bytes(summarize(rows, output["metrics"]))
     scores = accuracy(rows)
